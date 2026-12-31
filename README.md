@@ -29,6 +29,15 @@ Experimental on-console HID driver focused on providing third-party, non-XInput 
 
 ---
 
+## Mudanças Técnicas no Porte XSDK
+
+- **Reescrita para C:** Todo o código em C++ (que utilizava vetores STL, manipulação de arquivos do C++ e RapidJSON pesado) foi convertido para C puro, otimizando o plugin para o ambiente XSDK e reescrevendo os hooks do sistema.
+- **Compatibilidade:** O arquivo de configuração `hiddriver.json` permanece 100% compatível com o formato do projeto original.
+- **Correção de Estabilidade:** O problema/risco de travamento ao mapear ou conectar um segundo controle foi corrigido.
+- **Sistema de Logs:** Adicionado registro detalhado de depuração gravado em `hiddriver.log` na raiz do HD do console.
+
+---
+
 ## Como Fazer o Build (XSDK Port)
 
 Porte do `hiddriver360` para um plugin em C do **XSDK**, com combo de 2 botões no assistente.
