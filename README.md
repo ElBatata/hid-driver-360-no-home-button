@@ -79,4 +79,5 @@ https://github.com/user-attachments/assets/f090e5f4-538d-457f-8189-2c5b98579984
 - [Rapidjson](https://github.com/Tencent/rapidjson/) JSON library used to save/load user defined mappings.
 - [Lufa](https://github.com/abcminiuser/lufa) HID report descriptor parser implementation used in hiddriver360 is derived from their implementation.
 - [iMoD1998](https://github.com/iMoD1998) for creating the Detours library used in hiddriver360.
-- XSDK Port and 2-button combo assistant updates.
+- [XSDK Project](https://github.com/XboxDev/xsdk) - Pela ferramenta e SDK de desenvolvimento modernos para Xbox 360 que possibilitaram este porte em C puro.
+- Porte XSDK e melhorias por [Bat](https://github.com/ElBatata)
