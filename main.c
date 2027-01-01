@@ -782,7 +782,7 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 		while (still_mapping(s, generation) && (mapping_pressed >> 16))
 			sleep_ms(50);
 		mapping_tapped = 0;
-		notify("Aperte ", name, " (2 botões = combo, segure 3 s para pular)");
+		notify("Press ", name, " (2 buttons = combo; hold for 3 seconds to skip)");
 		while (result == CAPTURE_WAIT && still_mapping(s, generation)) {
 			// Um toque mais curto que o intervalo de leitura nao pode se perder.
 			const uint32_t tapped = __atomic_exchange_n(&mapping_tapped, 0, __ATOMIC_RELAXED);
@@ -795,7 +795,7 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 			sleep_ms(50);
 		}
 		if (result == CAPTURE_SKIP) {
-			notify("Botão pulado", NULL, NULL);
+			notify("Button skipped", NULL, NULL);
 			while (still_mapping(s, generation) && (mapping_pressed >> 16))
 				sleep_ms(50);
 			return;
@@ -809,7 +809,7 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 			return;
 		}
 		if (result == CAPTURE_TOO_MANY) {
-			notify("Use no máximo 2 botões, tente de novo", NULL, NULL);
+			notify("Use no more than 2 buttons; try again", NULL, NULL);
 			sleep_ms(1500);
 		}
 	}
@@ -819,12 +819,12 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 static int capture_axes(Slot *s, uint32_t generation, Mapping *m)
 {
 	static const struct { const char *name; uint8_t field; } steps[] = {
-		{ "analógico esquerdo para a direita", AXIS_X }, { "analógico esquerdo para cima", AXIS_Y },
-		{ "analógico direito para a direita", AXIS_Z }, { "analógico direito para cima", AXIS_RZ },
-		{ "gatilho esquerdo", AXIS_RX }, { "gatilho direito", AXIS_RY },
+		{ "left stick to the right", AXIS_X }, { "left stick up", AXIS_Y },
+		{ "right stick to the right", AXIS_Z }, { "right stick up", AXIS_RZ },
+		{ "left trigger", AXIS_RX }, { "right trigger", AXIS_RY },
 	};
 	int16_t baseline[AXIS_COUNT], current[AXIS_COUNT];
-	notify("Solte os analógicos e gatilhos", NULL, NULL);
+	notify("Release both sticks and triggers", NULL, NULL);
 	sleep_ms(2000);
 	for (int i = 0; i < AXIS_COUNT; i++)
 		baseline[i] = s->raw_axis[i];
@@ -834,7 +834,7 @@ static int capture_axes(Slot *s, uint32_t generation, Mapping *m)
 	for (size_t step = 0; step < sizeof steps / sizeof steps[0] && still_mapping(s, generation); step++) {
 		if (!(available & (uint8_t)~used))
 			break;
-		notify("Mova o ", steps[step].name, " (segure um botão 3 s para pular)");
+		notify("Move the ", steps[step].name, " (hold any button for 3 seconds to skip)");
 		int source = -1;
 		unsigned held = 0;
 		bool invert = false;
@@ -851,9 +851,9 @@ static int capture_axes(Slot *s, uint32_t generation, Mapping *m)
 			used |= (uint8_t)(1u << source);
 			mapping_set_axis(m, source, steps[step].field, invert, baseline[source]);
 			count++;
-			notify("Solte o ", steps[step].name, NULL);
+			notify("Release the ", steps[step].name, NULL);
 		} else {
-			notify("Passo pulado", NULL, NULL);
+			notify("Step skipped", NULL, NULL);
 		}
 		while (still_mapping(s, generation) && ((mapping_pressed >> 16) ||
 				(source >= 0 && (s->raw_axis[source] - baseline[source] > 6000 ||
@@ -877,10 +877,10 @@ static void run_assistant(Slot *s)
 	const uint32_t generation = s->generation;
 	static const struct { const char *name; uint8_t field; } steps[] = {
 		{ "A", BTN_A }, { "B", BTN_B }, { "X", BTN_X }, { "Y", BTN_Y }, { "LB", BTN_LB }, { "RB", BTN_RB },
-		{ "Back", BTN_BACK }, { "Start", BTN_START }, { "clique do analógico esquerdo", BTN_L3 },
-		{ "clique do analógico direito", BTN_R3 }, { "Xbox", BTN_XBOX }, { "LT", BTN_LT }, { "RT", BTN_RT },
-		{ "direcional esquerda", BTN_LEFT }, { "direcional direita", BTN_RIGHT }, { "direcional cima", BTN_UP },
-		{ "direcional baixo", BTN_DOWN },
+		{ "Back", BTN_BACK }, { "Start", BTN_START }, { "left stick click", BTN_L3 },
+		{ "right stick click", BTN_R3 }, { "Xbox", BTN_XBOX }, { "LT", BTN_LT }, { "RT", BTN_RT },
+		{ "D-pad left", BTN_LEFT }, { "D-pad right", BTN_RIGHT }, { "D-pad up", BTN_UP },
+		{ "D-pad down", BTN_DOWN },
 	};
 	// No Switch Pro o descritor nao descreve os dados: gatilhos e direcional sao botoes.
 	const bool nintendo = s->vid == 0x057E && s->pid == 0x2009;
@@ -909,7 +909,7 @@ static void run_assistant(Slot *s)
 
 	mapping_pressed = s->raw_pressed;
 	mapping_slot = (int)(s - slots);
-	notify(s->map ? "Remapeando: solte todos os botões" : "Controle desconhecido. Iniciando o mapeamento...",
+	notify(s->map ? "Remapping: release all buttons" : "Unknown controller. Starting button mapping...",
 		NULL, NULL);
 	sleep_ms(1500);
 	// O aperto que abriu o assistente nao pode virar o primeiro botao mapeado.
@@ -935,7 +935,7 @@ static void run_assistant(Slot *s)
 	}
 	if (!m.button_count) { // tudo pulado: nao troca um mapeamento que funciona por um vazio
 		mapping_slot = -1;
-		notify("Nada mapeado, mantendo o mapeamento anterior", NULL, NULL);
+		notify("No inputs mapped. Keeping the previous mapping.", NULL, NULL);
 		sleep_ms(1500);
 		return;
 	}
@@ -952,9 +952,9 @@ static void run_assistant(Slot *s)
 	s->map = &dynamic_maps[at];
 	mapping_slot = -1;
 	if (save_maps())
-		notify("Mapeamento concluído!", NULL, NULL);
+		notify("Mapping complete!", NULL, NULL);
 	else
-		notify("Mapeamento ativo, mas não foi salvo", NULL, NULL);
+		notify("Mapping is active, but could not be saved.", NULL, NULL);
 }
 
 // ---------------------------------------------------------------- inicializacao
@@ -1093,8 +1093,8 @@ void plugin_main(HANDLE module)
 	}
 	xsdk_plugin_log("hooks instalados");
 	if (json_was_bad)
-		notify(save_blocked ? "hiddriver.json com erro: nada será salvo até corrigir"
-			: "hiddriver.json com erro: cópia salva em hiddriver.bad.json", NULL, NULL);
+		notify(save_blocked ? "hiddriver.json is invalid. Changes will not be saved until the file is fixed."
+			: "hiddriver.json is invalid. A backup was saved as hiddriver.bad.json.", NULL, NULL);
 
 	// Nunca retorna: os hooks apontam para este modulo.
 	for (;;) {
