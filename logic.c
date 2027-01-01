@@ -11,6 +11,13 @@ typedef struct {
 	int32_t lmin, lmax;
 } Global;
 
+static int32_t signed_item(uint32_t value, uint32_t size)
+{
+	if (size && size < 4 && (value & (1u << (size * 8 - 1))))
+		value |= UINT32_MAX << (size * 8);
+	return (int32_t)value;
+}
+
 bool hid_parse(const uint8_t *desc, uint32_t len, HidInfo *info)
 {
 	Global g[2];
@@ -38,8 +45,8 @@ bool hid_parse(const uint8_t *desc, uint32_t len, HidInfo *info)
 		Global *s = &g[depth];
 		switch (item & 0xFC) {
 		case 0x04: s->page = (uint16_t)data; break;
-		case 0x14: s->lmin = (int32_t)data; break; // sem extensao de sinal, como no original
-		case 0x24: s->lmax = (int32_t)data; break;
+		case 0x14: s->lmin = signed_item(data, n); break;
+		case 0x24: s->lmax = s->lmin < 0 ? signed_item(data, n) : (int32_t)data; break;
 		case 0x74: s->size = (uint8_t)data; break;
 		case 0x94: s->count = (uint8_t)data; break;
 		case 0x84: s->id = (uint8_t)data; info->uses_ids = true; break;
@@ -167,6 +174,8 @@ bool hid_button_down(const uint8_t *payload, uint32_t len, const HidInfo *info, 
 int16_t hid_scale(uint32_t value, const HidField *f)
 {
 	int32_t raw = (int32_t)value;
+	if (f->lmin < 0 && f->bit_size && f->bit_size < 32 && (value & (1u << (f->bit_size - 1))))
+		raw = (int32_t)(value | (UINT32_MAX << f->bit_size));
 	if (f->lmax <= f->lmin)
 		return (int16_t)raw;
 	if (raw < f->lmin)
@@ -196,6 +205,15 @@ void hid_fill_report(const uint8_t *payload, uint32_t len, const HidInfo *info, 
 			result = -result;
 		if (result > 32767)
 			result = 32767;
+		// Gatilho num eixo com sinal: repouso no centro nao pode virar gatilho meio apertado.
+		if (a->field == AXIS_RX || a->field == AXIS_RY) { // gatilhos saem de 0 a 255
+			if (f->lmin < 0)
+				result = result > 0 ? result * 255 / 32767 : 0;
+			else
+				result = ((result + 32768) * 255 + 32767) / 65535;
+		} else {
+			result = axis_calibrate((int16_t)result, map->center[a->field], map->deadzone[a->field]);
+		}
 		out->axis[a->field] = (int16_t)result;
 	}
 
@@ -203,7 +221,8 @@ void hid_fill_report(const uint8_t *payload, uint32_t len, const HidInfo *info, 
 	uint32_t h;
 	if (hat && hat->report_id == report_id && hid_value(payload, len, hat, &h)) {
 		out->has_hat = true;
-		out->hat = h <= 7 ? (uint8_t)h : HAT_NEUTRAL;
+		const int32_t direction = (int32_t)h - hat->lmin; // alguns controles contam de 1 a 8
+		out->hat = direction >= 0 && direction <= 7 ? (uint8_t)direction : HAT_NEUTRAL;
 	}
 
 	bool used[256];
@@ -258,6 +277,127 @@ int capture_step(Capture *c, uint32_t pressed)
 	return ++c->held >= 60 ? CAPTURE_SKIP : CAPTURE_WAIT; // 60 x 50 ms = 3 s
 }
 
+bool hold_step(Hold *h, bool down)
+{
+	if (h->done)
+		return false;
+	if (h->age < UINT16_MAX)
+		h->age++;
+	if (!down) {
+		h->held = 0;
+		h->done = h->age >= 50;
+		return false;
+	}
+	if (++h->held < 60)
+		return false;
+	h->done = true;
+	return true;
+}
+
+void map_button_bits(const Mapping *map, uint32_t bits, Report *out)
+{
+	bool used[32] = { false };
+	memset(out->btn, 0, sizeof out->btn);
+	for (int i = 0; i < map->button_count; i++) {
+		const ButtonMap *b = &map->buttons[i];
+		if (!b->idx2 || b->idx >= 32 || b->idx2 > 32)
+			continue;
+		const unsigned second = b->idx2 - 1u;
+		if ((bits >> b->idx & 1) && (bits >> second & 1)) {
+			out->btn[b->field] = 1;
+			used[b->idx] = used[second] = true;
+		}
+	}
+	for (int i = 0; i < map->button_count; i++) {
+		const ButtonMap *b = &map->buttons[i];
+		if (!b->idx2 && b->idx < 32 && !used[b->idx] && (bits >> b->idx & 1))
+			out->btn[b->field] = 1;
+	}
+}
+
+bool mapping_uses(const Mapping *map, uint32_t pressed)
+{
+	const uint32_t count = pressed >> 16, first = (pressed >> 8) & 0xFF, second = pressed & 0xFF;
+	for (int i = 0; i < map->button_count; i++) {
+		const ButtonMap *b = &map->buttons[i];
+		if (count == 1 && !b->idx2 && b->idx == first)
+			return true;
+		if (count == 2 && b->idx2 && ((b->idx == first && b->idx2 - 1u == second) ||
+				(b->idx == second && b->idx2 - 1u == first)))
+			return true;
+	}
+	return false;
+}
+
+int16_t axis_calibrate(int16_t value, int16_t center, uint16_t deadzone)
+{
+	if (!center && !deadzone)
+		return value;
+	if (center <= -32768)
+		center = -32767;
+	if (center >= 32767)
+		center = 32766;
+	if (deadzone > 32766)
+		deadzone = 32766;
+	int32_t v = value;
+	if (v >= center)
+		v = (v - center) * 32767 / (32767 - center);
+	else
+		v = -((center - v) * 32768 / (center + 32768));
+	if (v > 0)
+		v = v <= deadzone ? 0 : (v - deadzone) * 32767 / (32767 - deadzone);
+	else if (v < 0)
+		v = -v <= deadzone ? 0 : -((-v - deadzone) * 32768 / (32768 - deadzone));
+	return (int16_t)v;
+}
+
+int axis_capture_detect(const int16_t baseline[AXIS_COUNT], const int16_t current[AXIS_COUNT],
+	uint8_t available, uint8_t used, bool *invert)
+{
+	int best = -1;
+	int32_t largest = 0, second = 0, selected_delta = 0;
+	for (int i = 0; i < AXIS_COUNT; i++) {
+		if (!(available & (1u << i)) || (used & (1u << i)))
+			continue;
+		const int32_t delta = (int32_t)current[i] - baseline[i];
+		const int32_t magnitude = delta < 0 ? -delta : delta;
+		if (magnitude > largest) {
+			second = largest;
+			largest = magnitude;
+			selected_delta = delta;
+			best = i;
+		} else if (magnitude > second) {
+			second = magnitude;
+		}
+	}
+	if (largest < 16000 || second >= largest * 3 / 4)
+		return -1;
+	*invert = selected_delta < 0;
+	return best;
+}
+
+void mapping_set_axis(Mapping *map, int source, uint8_t target, bool invert, int16_t rest)
+{
+	int count = 0;
+	for (int i = 0; i < map->axis_count; i++) {
+		const AxisMap a = map->axes[i];
+		if (a.field != target && a.usage != 0x30 + source)
+			map->axes[count++] = a;
+	}
+	map->axes[count++] = (AxisMap){ (uint16_t)(0x30 + source), target };
+	map->axis_count = (uint8_t)count;
+	map->invert = (uint8_t)(invert ? map->invert | (1u << source) : map->invert & ~(1u << source));
+	map->center[target] = 0;
+	map->deadzone[target] = 0;
+	if (target == AXIS_RX || target == AXIS_RY)
+		return;
+	int32_t center = invert ? -(int32_t)rest : rest;
+	// Repouso muito fora do meio indica analogico segurado: nao calibra o centro.
+	if (center > -8000 && center < 8000)
+		map->center[target] = (int16_t)center;
+	map->deadzone[target] = 1600;
+}
+
 // ---------------------------------------------------------------- mapeamentos prontos
 
 #define AXES { { 0x30, AXIS_X }, { 0x31, AXIS_Y }, { 0x32, AXIS_Z }, { 0x33, AXIS_RX }, { 0x34, AXIS_RY }, \
@@ -266,14 +406,14 @@ int capture_step(Capture *c, uint32_t pressed)
 #define PS_BUTTONS { { 1, 0, BTN_A }, { 2, 0, BTN_B }, { 0, 0, BTN_X }, { 3, 0, BTN_Y }, { 4, 0, BTN_LB }, \
 	{ 5, 0, BTN_RB }, { 8, 0, BTN_BACK }, { 9, 0, BTN_START }, { 10, 0, BTN_L3 }, { 11, 0, BTN_R3 }, \
 	{ 12, 0, BTN_XBOX } }
-#define PS(v, p) { v, p, 6, 11, INVERT_STICKS, AXES, PS_BUTTONS }
+#define PS(v, p) { v, p, 6, 11, INVERT_STICKS, AXES, PS_BUTTONS, { 0 }, { 0 } }
 
 static const Mapping static_maps[] = {
 	{ 1356, 616, 6, 17, INVERT_STICKS, AXES, { // DualShock 3
 		{ 14, 0, BTN_A }, { 13, 0, BTN_B }, { 15, 0, BTN_X }, { 12, 0, BTN_Y }, { 10, 0, BTN_LB },
 		{ 11, 0, BTN_RB }, { 8, 0, BTN_LT }, { 9, 0, BTN_RT }, { 0, 0, BTN_BACK }, { 3, 0, BTN_START },
 		{ 1, 0, BTN_L3 }, { 2, 0, BTN_R3 }, { 16, 0, BTN_XBOX }, { 7, 0, BTN_LEFT }, { 5, 0, BTN_RIGHT },
-		{ 4, 0, BTN_UP }, { 6, 0, BTN_DOWN } } },
+		{ 4, 0, BTN_UP }, { 6, 0, BTN_DOWN } }, { 0 }, { 0 } },
 	PS(1356, 2508), PS(1356, 1476), PS(1356, 0x0BA0), PS(1356, 3302), PS(1356, 0x0DF2),
 	PS(0x057E, 0x2009), // Switch Pro: relatorio decodificado a parte
 };
@@ -390,6 +530,27 @@ static int find_name(const char *const *names, int count, const char *name)
 	return -1;
 }
 
+static void calibration_values(Json *j, Mapping *m, bool centers)
+{
+	bool first = true;
+	char axis[4];
+	need(j, '{');
+	while (next_key(j, &first, axis, sizeof axis)) {
+		ws(j);
+		const bool negative = centers && eat(j, '-');
+		const uint32_t value = number(j);
+		const int a = find_name(axis_names, AXIS_COUNT, axis);
+		if (a < 0 || value > 32766u + (uint32_t)(centers && negative)) {
+			j->bad = true;
+			continue;
+		}
+		if (centers)
+			m->center[a] = negative ? -(int16_t)value : (int16_t)value;
+		else
+			m->deadzone[a] = (uint16_t)value;
+	}
+}
+
 // axes: {"usage":n,"field":s}; buttons: {"idx":n,"idx2":n,"field":s}
 static void entries(Json *j, Mapping *m, bool axes)
 {
@@ -444,6 +605,10 @@ int mapping_parse_json(const char *text, Mapping *maps, int max)
 				m.pid = (uint16_t)number(&j);
 			else if (!strcmp(key, "axes"))
 				entries(&j, &m, true);
+			else if (!strcmp(key, "center"))
+				calibration_values(&j, &m, true);
+			else if (!strcmp(key, "deadzone"))
+				calibration_values(&j, &m, false);
 			else if (!strcmp(key, "buttons"))
 				entries(&j, &m, false);
 			else if (!strcmp(key, "invert")) {
@@ -522,7 +687,30 @@ int mapping_write_json(const Mapping *maps, int count, char *out, int size)
 			put(&t, axis_names[a]);
 			put(&t, m->invert & (1u << a) ? "\": true" : "\": false");
 		}
-		put(&t, "}}");
+		put(&t, "}");
+		bool calibrated = false;
+		for (int a = 0; a < AXIS_COUNT; a++)
+			calibrated = calibrated || m->center[a] || m->deadzone[a];
+		if (calibrated) {
+			put(&t, ",\n   \"center\": {");
+			for (int a = 0; a < AXIS_COUNT; a++) {
+				put(&t, a ? ", \"" : "\"");
+				put(&t, axis_names[a]);
+				put(&t, "\": ");
+				if (m->center[a] < 0)
+					put(&t, "-");
+				put_number(&t, m->center[a] < 0 ? (uint32_t)-(int32_t)m->center[a] : (uint32_t)m->center[a]);
+			}
+			put(&t, "},\n   \"deadzone\": {");
+			for (int a = 0; a < AXIS_COUNT; a++) {
+				put(&t, a ? ", \"" : "\"");
+				put(&t, axis_names[a]);
+				put(&t, "\": ");
+				put_number(&t, m->deadzone[a]);
+			}
+			put(&t, "}");
+		}
+		put(&t, "}");
 	}
 	put(&t, "\n]\n");
 	return t.n <= size ? t.n : -1;

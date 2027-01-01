@@ -32,6 +32,8 @@ typedef struct {
 	uint8_t axis_count, button_count, invert; // invert: bit n = eixo n
 	AxisMap axes[AXIS_COUNT];
 	ButtonMap buttons[MAP_MAX_BUTTONS];
+	int16_t center[AXIS_COUNT];    // repouso de cada saida; 0 = sem ajuste
+	uint16_t deadzone[AXIS_COUNT]; // 0 = sem zona morta
 } Mapping;
 
 typedef struct {
@@ -58,6 +60,20 @@ enum { CAPTURE_WAIT, CAPTURE_DONE, CAPTURE_SKIP, CAPTURE_TOO_MANY };
 // Chamar a cada 50 ms com o estado atual.
 int capture_step(Capture *capture, uint32_t pressed);
 
+// Segurar para remapear: chamar a cada 100 ms. O aperto precisa comecar nos primeiros 5 s da conexao
+// e durar 6 s. Devolve true uma unica vez.
+typedef struct { uint16_t age, held; bool done; } Hold;
+bool hold_step(Hold *hold, bool down);
+// Aplica um mapeamento sobre botoes em mascara de bits (Switch Pro).
+void map_button_bits(const Mapping *map, uint32_t bits, Report *out);
+// O mesmo botao (ou o mesmo combo) ja foi usado em outro passo?
+bool mapping_uses(const Mapping *map, uint32_t pressed);
+int16_t axis_calibrate(int16_t value, int16_t center, uint16_t deadzone);
+// Qual eixo fisico se moveu; -1 = nenhum claramente.
+int axis_capture_detect(const int16_t baseline[AXIS_COUNT], const int16_t current[AXIS_COUNT],
+	uint8_t available, uint8_t used, bool *invert);
+// Liga o eixo fisico source a saida target, substituindo o que usava qualquer um dos dois.
+void mapping_set_axis(Mapping *map, int source, uint8_t target, bool invert, int16_t rest);
 const Mapping *mapping_static(uint16_t vid, uint16_t pid);
 int mapping_parse_json(const char *text, Mapping *maps, int max); // -1 = erro
 int mapping_write_json(const Mapping *maps, int count, char *out, int size); // bytes, -1 = nao coube

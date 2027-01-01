@@ -86,6 +86,15 @@ typedef struct {
 	const Mapping *map;
 	Report state;
 	HidInfo info;
+	volatile bool input_held;   // algum comando acionado agora
+	volatile uint32_t raw_pressed; // botoes fisicos, no formato de hid_pressed
+	Hold hold;
+	bool guide_down;
+	volatile int16_t raw_axis[AXIS_COUNT]; // eixos fisicos, para o assistente
+	volatile uint8_t raw_axis_mask;
+	bool removing;             // desconectado, esperando o USB devolver as transferencias
+	uint8_t pending_transfers; // transferencias na fila do USB
+	uint8_t usb_errors;        // falhas seguidas de leitura
 } Slot;
 
 static Slot slots[SLOTS];
@@ -95,6 +104,7 @@ static int dynamic_count;
 
 static volatile int mapping_slot = -1;
 static volatile uint32_t mapping_pressed;
+static volatile uint32_t mapping_tapped; // maior aperto desde a ultima leitura do assistente
 
 // ---------------------------------------------------------------- funcoes achadas em tempo de execucao
 
@@ -199,14 +209,21 @@ static void sleep_ms(uint32_t ms)
 	KeDelayExecutionThread(0, 0, &interval);
 }
 
+// Converte ASCII e os acentos do portugues (UTF-8 de dois bytes) para UTF-16.
 static void notify(const char *first, const char *second, const char *third)
 {
 	static uint16_t text[160];
 	const char *parts[3] = { first, second, third };
 	int n = 0;
-	for (int p = 0; p < 3; p++)
-		for (const char *s = parts[p]; s && *s && n < 159; s++)
-			text[n++] = (uint8_t)*s;
+	for (int i = 0; i < 3; i++)
+		for (const uint8_t *p = (const uint8_t *)parts[i]; p && *p && n < 159; p++) {
+			if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+				text[n++] = (uint16_t)(((p[0] & 0x1F) << 6) | (p[1] & 0x3F));
+				p++;
+			} else {
+				text[n++] = *p;
+			}
+		}
 	text[n] = 0;
 	XNotifyQueueUI(80, 0xFF, 1, text, NULL);
 }
@@ -222,6 +239,21 @@ static int open_file(const char *path, uint32_t access, uint32_t disposition, HA
 }
 
 static char json_text[32 * 1024];
+#define BAD_PATH "\\Device\\Harddisk0\\Partition1\\hiddriver.bad.json"
+static bool json_was_bad; // o arquivo tinha erro ao carregar
+static bool save_blocked; // e nao deu para guardar uma copia: nao sobrescrever
+
+static bool write_file(const char *path, const char *data, uint32_t length)
+{
+	HANDLE file;
+	IO_STATUS_BLOCK io;
+	const uint64_t offset = 0;
+	if (!open_file(path, GENERIC_WRITE, FILE_OVERWRITE_IF, &file))
+		return false;
+	const NTSTATUS status = NtWriteFile(file, 0, NULL, NULL, &io, data, length, &offset);
+	NtClose(file);
+	return NT_SUCCESS(status) && io.information == length;
+}
 
 static void load_maps(void)
 {
@@ -239,24 +271,22 @@ static void load_maps(void)
 	NtClose(file);
 	json_text[offset] = 0;
 	const int count = mapping_parse_json(json_text, dynamic_maps, MAP_MAX);
-	if (count < 0)
+	if (count < 0) {
 		xsdk_plugin_log("hiddriver.json com erro de sintaxe");
-	else
+		json_was_bad = true;
+		save_blocked = !write_file(BAD_PATH, json_text, (uint32_t)offset);
+	} else
 		dynamic_count = count;
 }
 
-static void save_maps(void)
+static bool save_maps(void)
 {
-	HANDLE file;
-	IO_STATUS_BLOCK io;
-	const uint64_t offset = 0;
-	const int length = mapping_write_json(dynamic_maps, dynamic_count, json_text, sizeof json_text);
-	if (length < 0 || !open_file(MAP_PATH, GENERIC_WRITE, FILE_OVERWRITE_IF, &file)) {
+	const int length = save_blocked ? -1 : mapping_write_json(dynamic_maps, dynamic_count, json_text, sizeof json_text);
+	if (length < 0 || !write_file(MAP_PATH, json_text, (uint32_t)length)) {
 		xsdk_plugin_log("falha ao salvar hiddriver.json");
-		return;
+		return false;
 	}
-	NtWriteFile(file, 0, NULL, NULL, &io, json_text, (uint32_t)length, &offset);
-	NtClose(file);
+	return true;
 }
 
 static const Mapping *find_map(uint16_t vid, uint16_t pid)
@@ -270,6 +300,24 @@ static const Mapping *find_map(uint16_t vid, uint16_t pid)
 // ---------------------------------------------------------------- transferencias USB
 
 static uint16_t swap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+
+static Slot *slot_of(const Extension *ext);
+
+static void transfer_finished(Slot *s)
+{
+	if (s->pending_transfers)
+		s->pending_transfers--;
+	if (s->removing && !s->pending_transfers) {
+		s->device = NULL;
+		s->used = false;
+	}
+}
+
+static int queue_transfer(Slot *s, void *transfer)
+{
+	s->pending_transfers++;
+	return UsbdQueueAsyncTransfer(s->device, transfer);
+}
 
 static void send_control(Extension *ext, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
 	uint16_t length, void *data, uint32_t callback)
@@ -285,13 +333,21 @@ static void send_control(Extension *ext, uint8_t type, uint8_t request, uint16_t
 	c->trb.flags = 1;
 	c->trb.callback = callback;
 	c->trb.saved_endpoint = c->trb.endpoint;
-	UsbdQueueAsyncTransfer(ext->device, c);
+	Slot *const s = slot_of(ext);
+	if (s)
+		(void)queue_transfer(s, c);
 }
 
 static int noop_complete(uint32_t handle, int status)
 {
-	(void)handle;
 	(void)status;
+	for (int i = 0; i < SLOTS; i++) {
+		Slot *const s = &slots[i];
+		if (s->used && (handle == ADDR(&s->dma->out_trb) || handle == ADDR(&s->dma->ext.control_trb))) {
+			transfer_finished(s);
+			break;
+		}
+	}
 	return 0;
 }
 
@@ -303,7 +359,7 @@ static void send_out(Slot *s, uint8_t *data, uint32_t length)
 	t->flags = 1;
 	t->callback = ADDR(noop_complete);
 	t->saved_endpoint = t->endpoint;
-	UsbdQueueAsyncTransfer(s->device, t);
+	(void)queue_transfer(s, t);
 }
 
 static Slot *slot_of(const Extension *ext)
@@ -324,6 +380,38 @@ static int16_t stick(uint32_t raw)
 	if (raw >= 2000)
 		return (int16_t)((int32_t)(raw - 2000) * 32767 / 1500);
 	return (int16_t)((int32_t)(2000 - raw) * -32768 / 1500);
+}
+
+static uint32_t pressed_from_bits(uint32_t bits)
+{
+	uint32_t count = 0, first = 0, second = 0;
+	for (unsigned i = 0; i < 32; i++) {
+		if (!(bits >> i & 1))
+			continue;
+		if (count == 0)
+			first = i;
+		else if (count == 1)
+			second = i;
+		count++;
+	}
+	return (count << 16) | (first << 8) | second;
+}
+
+static bool beyond(int16_t value, int limit)
+{
+	return value > limit || value < -limit;
+}
+
+// Analogicos so contam nos controles com layout conhecido: num generico um eixo pode
+// repousar no extremo e dispararia o remapeamento em toda conexao.
+static bool any_input(const Slot *s, const Report *r, uint32_t pressed)
+{
+	if ((pressed >> 16) || (r->has_hat && r->hat != HAT_NEUTRAL))
+		return true;
+	if (!mapping_static(s->vid, s->pid))
+		return false;
+	return beyond(r->axis[AXIS_X], 22000) || beyond(r->axis[AXIS_Y], 22000) || beyond(r->axis[AXIS_Z], 22000) ||
+		beyond(r->axis[AXIS_RZ], 22000) || r->axis[AXIS_RX] > 190 || r->axis[AXIS_RY] > 190;
 }
 
 static void read_switch_pro(const uint8_t *p, Report *r)
@@ -347,13 +435,29 @@ static void read_switch_pro(const uint8_t *p, Report *r)
 
 static int interrupt_complete(uint32_t handle, int status)
 {
-	(void)status;
 	Extension *const ext = (Extension *)(uintptr_t)(handle - 4);
-	if (!ext->device || !ext->device->driver || ext->device->driver->cleanup_done)
-		return 0;
 	Slot *const s = slot_of(ext);
 	if (!s)
 		return 0;
+	const bool removing = s->removing;
+	transfer_finished(s);
+	if (removing || !ext->device || !ext->device->driver || ext->device->driver->cleanup_done)
+		return 0;
+	if (status != 0) {
+		// Solta tudo. Insiste algumas vezes e depois desiste ate o controle ser reconectado.
+		memset(&s->state, 0, sizeof s->state);
+		s->input_held = false;
+		s->raw_pressed = 0;
+		if (mapping_slot == (int)(s - slots))
+			mapping_pressed = 0;
+		if (++s->usb_errors <= 5)
+			return queue_transfer(s, &ext->interrupt_trb);
+		DbgPrint("hiddriver: falha no relatorio USB %x; reconecte o controle\n", status);
+		if (mapping_slot == (int)(s - slots))
+			mapping_slot = -1;
+		return 0;
+	}
+	s->usb_errors = 0;
 	const bool nintendo = s->vid == 0x057E && s->pid == 0x2009;
 
 	if (nintendo && s->nintendo == NIN_INITIAL) {
@@ -372,30 +476,60 @@ static int interrupt_complete(uint32_t handle, int status)
 	uint32_t length = s->packet_size;
 	if (s->info.uses_ids) {
 		if (payload[0] != s->report_id || !length)
-			return UsbdQueueAsyncTransfer(ext->device, &ext->interrupt_trb);
+			return queue_transfer(s, &ext->interrupt_trb);
 		payload++;
 		length--;
 	}
 
 	Report r;
 	memset(&r, 0, sizeof r);
+	uint32_t pressed = 0;
+	const Mapping *const map = s->map;
 	if (nintendo) {
-		if (length >= 11)
+		if (length >= 11) {
 			read_switch_pro(payload, &r);
-	} else if (s->map) {
-		hid_fill_report(payload, length, &s->info, s->report_id, s->map, &r);
-	} else if (mapping_slot == (int)(s - slots)) {
-		mapping_pressed = hid_pressed(payload, length, &s->info, s->report_id);
+			const uint32_t bits = (payload[2] | ((uint32_t)payload[3] << 8) | ((uint32_t)payload[4] << 16)) &
+				0x00CF1FCFu;
+			pressed = pressed_from_bits(bits);
+			if (map && map != mapping_static(s->vid, s->pid))
+				map_button_bits(map, bits, &r);
+		}
+	} else {
+		pressed = hid_pressed(payload, length, &s->info, s->report_id);
+		for (int a = 0; a < AXIS_COUNT; a++) {
+			const HidField *f = hid_find(&s->info, 1, (uint16_t)(0x30 + a), s->report_id);
+			uint32_t value;
+			if (f && f->report_id == s->report_id && hid_value(payload, length, f, &value)) {
+				s->raw_axis[a] = hid_scale(value, f);
+				s->raw_axis_mask |= (uint8_t)(1u << a);
+			}
+		}
+		if (map)
+			hid_fill_report(payload, length, &s->info, s->report_id, map, &r);
+	}
+	s->raw_pressed = pressed;
+	s->input_held = map && any_input(s, &r, pressed);
+	if (mapping_slot == (int)(s - slots)) { // o assistente le os botoes; o jogo nao recebe nada
+		mapping_pressed = pressed;
+		if ((pressed >> 16) > (mapping_tapped >> 16))
+			mapping_tapped = pressed;
+		memset(&r, 0, sizeof r);
 	}
 	s->state = r;
-	return UsbdQueueAsyncTransfer(ext->device, &ext->interrupt_trb);
+	return queue_transfer(s, &ext->interrupt_trb);
 }
 
 static int control_complete(uint32_t handle, int status)
 {
 	Extension *const ext = (Extension *)(uintptr_t)(handle - 36);
 	Slot *const s = slot_of(ext);
-	if (!s || status != 0) {
+	if (!s)
+		return status;
+	const bool removing = s->removing;
+	transfer_finished(s);
+	if (removing)
+		return 0;
+	if (status != 0) {
 		DbgPrint("hiddriver: transferencia de controle falhou %x\n", status);
 		return status;
 	}
@@ -436,7 +570,7 @@ static int control_complete(uint32_t handle, int status)
 
 	if (s->vid == 0x054C && s->pid == 0x0268) // handshake do DualShock 3
 		send_control(ext, 0x21, 0x09, 0x03F4, 0, 4, s->dma->ds3_start, ADDR(noop_complete));
-	return UsbdQueueAsyncTransfer(ext->device, &ext->interrupt_trb);
+	return queue_transfer(s, &ext->interrupt_trb);
 }
 
 // ---------------------------------------------------------------- conexao e remocao
@@ -462,6 +596,10 @@ static int add_device(DeviceHandle *device)
 	Slot *s = NULL;
 	for (int i = 0; i < SLOTS && !s; i++)
 		if (!slots[i].used)
+			s = &slots[i];
+	// Se o USB nunca devolver uma transferencia, a vaga desconectada e reaproveitada mesmo assim.
+	for (int i = 0; i < SLOTS && !s; i++)
+		if (slots[i].removing)
 			s = &slots[i];
 	if (!s)
 		return original_add(device);
@@ -502,15 +640,19 @@ static int remove_device(DeviceHandle *device)
 {
 	for (int i = 0; i < SLOTS; i++) {
 		Slot *const s = &slots[i];
-		if (!s->used || s->device != device)
+		if (!s->used || s->removing || s->device != device)
 			continue;
 		if (mapping_slot == i)
 			mapping_slot = -1;
 		s->dma->ext.cleanup_done = 1;
 		s->ready = false;
-		s->used = false;
+		s->removing = true;
 		device->driver = NULL;
 		XamUserBindDeviceCallback(0xA7553952u + (uint32_t)i, CONTEXT_BASE + (uint32_t)i, 0, 1, NULL);
+		if (!s->pending_transfers) {
+			s->device = NULL;
+			s->used = false;
+		}
 		return 0;
 	}
 	return original_remove(device);
@@ -588,20 +730,15 @@ static int read_state_hook(uint32_t context, uint32_t *packet, Gamepad *pad, int
 		return ERR_INVALID_PARAMETER;
 	const Report r = s->state;
 
-	static uint64_t last_guide;
-	if (r.btn[BTN_XBOX]) {
-		uint64_t now;
-		KeQuerySystemTime(&now);
-		if (now - last_guide >= 10000000u) { // 1 s
-			last_guide = now;
-			XamInputSendXenonButtonPress(s->user_index);
-		}
-	}
+	if (r.btn[BTN_XBOX] && !s->guide_down)
+		XamInputSendXenonButtonPress(s->user_index);
+	s->guide_down = r.btn[BTN_XBOX] != 0;
 
 	static const uint16_t xinput[BTN_COUNT] = {
 		[BTN_A] = 0x1000, [BTN_B] = 0x2000, [BTN_X] = 0x4000, [BTN_Y] = 0x8000, [BTN_LB] = 0x0100,
 		[BTN_RB] = 0x0200, [BTN_BACK] = 0x0020, [BTN_START] = 0x0010, [BTN_L3] = 0x0040, [BTN_R3] = 0x0080,
 	};
+	pad->buttons = 0; // o buffer de quem chama pode vir com botoes antigos
 	for (int i = 0; i < BTN_COUNT; i++)
 		if (r.btn[i])
 			pad->buttons |= xinput[i];
@@ -642,13 +779,23 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 	while (still_mapping(s, generation)) {
 		Capture c = { 0, 0 };
 		int result = CAPTURE_WAIT;
-		notify("Press ", name, " (2 buttons = combo, hold 3s to skip)");
+		while (still_mapping(s, generation) && (mapping_pressed >> 16))
+			sleep_ms(50);
+		mapping_tapped = 0;
+		notify("Aperte ", name, " (2 botões = combo, segure 3 s para pular)");
 		while (result == CAPTURE_WAIT && still_mapping(s, generation)) {
-			result = capture_step(&c, mapping_pressed);
+			// Um toque mais curto que o intervalo de leitura nao pode se perder.
+			const uint32_t tapped = __atomic_exchange_n(&mapping_tapped, 0, __ATOMIC_RELAXED);
+			const uint32_t now = mapping_pressed;
+			result = capture_step(&c, (tapped >> 16) > (now >> 16) ? tapped : now);
+			if (result == CAPTURE_DONE && mapping_uses(m, c.best)) { // aperto repetido: ignora
+				c = (Capture){ 0, 0 };
+				result = CAPTURE_WAIT;
+			}
 			sleep_ms(50);
 		}
 		if (result == CAPTURE_SKIP) {
-			notify("Mapping skipped", NULL, NULL);
+			notify("Botão pulado", NULL, NULL);
 			while (still_mapping(s, generation) && (mapping_pressed >> 16))
 				sleep_ms(50);
 			return;
@@ -658,13 +805,71 @@ static void capture(Slot *s, uint32_t generation, const char *name, uint8_t fiel
 			b->idx = (uint8_t)(c.best >> 8);
 			b->idx2 = (c.best >> 16) == 2 ? (uint8_t)((c.best & 0xFF) + 1) : 0;
 			b->field = field;
+			sleep_ms(2000); // deixa o aviso sair da tela antes do proximo
 			return;
 		}
 		if (result == CAPTURE_TOO_MANY) {
-			notify("Use at most 2 buttons, try again", NULL, NULL);
+			notify("Use no máximo 2 botões, tente de novo", NULL, NULL);
 			sleep_ms(1500);
 		}
 	}
+}
+
+// Pergunta analogicos e gatilhos. Um passo pulado mantem o que ja havia. Devolve quantos foram lidos.
+static int capture_axes(Slot *s, uint32_t generation, Mapping *m)
+{
+	static const struct { const char *name; uint8_t field; } steps[] = {
+		{ "analógico esquerdo para a direita", AXIS_X }, { "analógico esquerdo para cima", AXIS_Y },
+		{ "analógico direito para a direita", AXIS_Z }, { "analógico direito para cima", AXIS_RZ },
+		{ "gatilho esquerdo", AXIS_RX }, { "gatilho direito", AXIS_RY },
+	};
+	int16_t baseline[AXIS_COUNT], current[AXIS_COUNT];
+	notify("Solte os analógicos e gatilhos", NULL, NULL);
+	sleep_ms(2000);
+	for (int i = 0; i < AXIS_COUNT; i++)
+		baseline[i] = s->raw_axis[i];
+	const uint8_t available = s->raw_axis_mask;
+	uint8_t used = 0;
+	int count = 0;
+	for (size_t step = 0; step < sizeof steps / sizeof steps[0] && still_mapping(s, generation); step++) {
+		if (!(available & (uint8_t)~used))
+			break;
+		notify("Mova o ", steps[step].name, " (segure um botão 3 s para pular)");
+		int source = -1;
+		unsigned held = 0;
+		bool invert = false;
+		while (still_mapping(s, generation) && source < 0 && held < 60) {
+			for (int i = 0; i < AXIS_COUNT; i++)
+				current[i] = s->raw_axis[i];
+			source = axis_capture_detect(baseline, current, available, used, &invert);
+			held = (mapping_pressed >> 16) ? held + 1 : 0;
+			sleep_ms(50);
+		}
+		if (!still_mapping(s, generation))
+			break;
+		if (source >= 0) {
+			used |= (uint8_t)(1u << source);
+			mapping_set_axis(m, source, steps[step].field, invert, baseline[source]);
+			count++;
+			notify("Solte o ", steps[step].name, NULL);
+		} else {
+			notify("Passo pulado", NULL, NULL);
+		}
+		while (still_mapping(s, generation) && ((mapping_pressed >> 16) ||
+				(source >= 0 && (s->raw_axis[source] - baseline[source] > 6000 ||
+					baseline[source] - s->raw_axis[source] > 6000))))
+			sleep_ms(50);
+		sleep_ms(2000);
+	}
+	return count;
+}
+
+static bool analog_trigger(const Slot *s, const Mapping *m, uint8_t field)
+{
+	for (int i = 0; i < m->axis_count; i++)
+		if (m->axes[i].field == field)
+			return (s->raw_axis_mask >> (m->axes[i].usage - 0x30u)) & 1;
+	return false;
 }
 
 static void run_assistant(Slot *s)
@@ -672,35 +877,51 @@ static void run_assistant(Slot *s)
 	const uint32_t generation = s->generation;
 	static const struct { const char *name; uint8_t field; } steps[] = {
 		{ "A", BTN_A }, { "B", BTN_B }, { "X", BTN_X }, { "Y", BTN_Y }, { "LB", BTN_LB }, { "RB", BTN_RB },
-		{ "Back", BTN_BACK }, { "Start", BTN_START }, { "Left Stick Click", BTN_L3 },
-		{ "Right Stick Click", BTN_R3 }, { "Xbox", BTN_XBOX }, { "LT", BTN_LT }, { "RT", BTN_RT },
-		{ "D-Pad Left", BTN_LEFT }, { "D-Pad Right", BTN_RIGHT }, { "D-Pad Up", BTN_UP },
-		{ "D-Pad Down", BTN_DOWN },
+		{ "Back", BTN_BACK }, { "Start", BTN_START }, { "clique do analógico esquerdo", BTN_L3 },
+		{ "clique do analógico direito", BTN_R3 }, { "Xbox", BTN_XBOX }, { "LT", BTN_LT }, { "RT", BTN_RT },
+		{ "direcional esquerda", BTN_LEFT }, { "direcional direita", BTN_RIGHT }, { "direcional cima", BTN_UP },
+		{ "direcional baixo", BTN_DOWN },
 	};
-	int axes = 0;
-	for (uint16_t usage = 0x30; usage <= 0x35; usage++)
-		axes += hid_find(&s->info, 1, usage, s->report_id) != NULL;
-	const bool has_hat = hid_find_hat(&s->info, s->report_id) != NULL;
+	// No Switch Pro o descritor nao descreve os dados: gatilhos e direcional sao botoes.
+	const bool nintendo = s->vid == 0x057E && s->pid == 0x2009;
+	const bool has_hat = !nintendo && hid_find_hat(&s->info, s->report_id) != NULL;
 
 	static Mapping m;
 	memset(&m, 0, sizeof m);
 	m.vid = s->vid;
 	m.pid = s->pid;
-	m.invert = (1u << AXIS_Y) | (1u << AXIS_RZ);
-	for (int a = 0; a < AXIS_COUNT; a++) {
-		m.axes[a].usage = (uint16_t)(0x30 + a);
-		m.axes[a].field = (uint8_t)a;
+	// Parte do que ja funciona; os passos de eixo so substituem o que for lido.
+	const Mapping *const previous = s->map;
+	if (previous) {
+		m.invert = previous->invert;
+		m.axis_count = previous->axis_count;
+		memcpy(m.axes, previous->axes, sizeof m.axes);
+		memcpy(m.center, previous->center, sizeof m.center);
+		memcpy(m.deadzone, previous->deadzone, sizeof m.deadzone);
+	} else {
+		m.invert = (1u << AXIS_Y) | (1u << AXIS_RZ);
+		for (int a = 0; a < AXIS_COUNT; a++) {
+			m.axes[a].usage = (uint16_t)(0x30 + a);
+			m.axes[a].field = (uint8_t)a;
+		}
+		m.axis_count = AXIS_COUNT;
 	}
-	m.axis_count = AXIS_COUNT;
 
-	mapping_pressed = 0;
+	mapping_pressed = s->raw_pressed;
 	mapping_slot = (int)(s - slots);
-	notify("Unknown controller connected. Starting mapping process...", NULL, NULL);
+	notify(s->map ? "Remapeando: solte todos os botões" : "Controle desconhecido. Iniciando o mapeamento...",
+		NULL, NULL);
 	sleep_ms(1500);
+	// O aperto que abriu o assistente nao pode virar o primeiro botao mapeado.
+	while (still_mapping(s, generation) && ((mapping_pressed >> 16) || s->input_held))
+		sleep_ms(50);
 
+	// Os analogicos do Switch Pro sao lidos a parte e nao usam o mapa.
+	const int axes_read = nintendo ? 0 : capture_axes(s, generation, &m);
 	for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
 		const uint8_t f = steps[i].field;
-		if ((f == BTN_LT || f == BTN_RT) && axes > 4)
+		if (!nintendo && ((f == BTN_LT && analog_trigger(s, &m, AXIS_RX)) ||
+				(f == BTN_RT && analog_trigger(s, &m, AXIS_RY))))
 			continue; // gatilhos analogicos
 		if (f >= BTN_LEFT && has_hat)
 			continue;
@@ -708,6 +929,16 @@ static void run_assistant(Slot *s)
 	}
 	if (!still_mapping(s, generation))
 		return;
+	if (!m.button_count && axes_read && previous) { // so os eixos foram refeitos
+		m.button_count = previous->button_count;
+		memcpy(m.buttons, previous->buttons, sizeof m.buttons);
+	}
+	if (!m.button_count) { // tudo pulado: nao troca um mapeamento que funciona por um vazio
+		mapping_slot = -1;
+		notify("Nada mapeado, mantendo o mapeamento anterior", NULL, NULL);
+		sleep_ms(1500);
+		return;
+	}
 
 	// Sobrescreve a entrada do mesmo controle; o vetor e fixo, entao os ponteiros continuam validos.
 	int at = 0;
@@ -720,8 +951,10 @@ static void run_assistant(Slot *s)
 		dynamic_count++;
 	s->map = &dynamic_maps[at];
 	mapping_slot = -1;
-	save_maps();
-	notify("Mapping complete! Controller ready.", NULL, NULL);
+	if (save_maps())
+		notify("Mapeamento concluído!", NULL, NULL);
+	else
+		notify("Mapeamento ativo, mas não foi salvo", NULL, NULL);
 }
 
 // ---------------------------------------------------------------- inicializacao
@@ -859,12 +1092,19 @@ void plugin_main(HANDLE module)
 		return; // descarrega o plugin
 	}
 	xsdk_plugin_log("hooks instalados");
+	if (json_was_bad)
+		notify(save_blocked ? "hiddriver.json com erro: nada será salvo até corrigir"
+			: "hiddriver.json com erro: cópia salva em hiddriver.bad.json", NULL, NULL);
 
 	// Nunca retorna: os hooks apontam para este modulo.
 	for (;;) {
 		for (int i = 0; i < SLOTS; i++) {
 			Slot *const s = &slots[i];
-			if (s->used && s->ready && !s->map)
+			if (!s->used || !s->ready)
+				continue;
+			if (!s->map)
+				run_assistant(s);
+			else if (hold_step(&s->hold, s->input_held))
 				run_assistant(s);
 		}
 		sleep_ms(100);

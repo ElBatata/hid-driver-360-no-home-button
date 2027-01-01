@@ -78,6 +78,73 @@ int main(void)
 	assert(mapping_parse_json("[{", back, 4) == -1);
 	assert(mapping_parse_json("lixo", back, 4) == -1);
 	assert(mapping_static(1356, 616)->button_count == 17);
+	Hold h = { 0 };
+	for (int i = 0; i < 59; i++)
+		assert(!hold_step(&h, true));
+	assert(hold_step(&h, true) && !hold_step(&h, true));
+	h = (Hold){ 0 }; // comecou tarde demais: nunca dispara
+	for (int i = 0; i < 50; i++)
+		assert(!hold_step(&h, false));
+	for (int i = 0; i < 100; i++)
+		assert(!hold_step(&h, true));
+	h = (Hold){ 0 }; // soltar zera a contagem
+	for (int i = 0; i < 40; i++)
+		assert(!hold_step(&h, true));
+	assert(!hold_step(&h, false));
+	for (int i = 0; i < 59; i++)
+		assert(!hold_step(&h, true));
+	assert(hold_step(&h, true));
+	Report bits = { 0 };
+	map_button_bits(&m, 1u << 8, &bits);
+	assert(bits.btn[BTN_BACK] && !bits.btn[BTN_XBOX]);
+	map_button_bits(&m, 3u << 8, &bits);
+	assert(bits.btn[BTN_XBOX] && !bits.btn[BTN_BACK] && !bits.btn[BTN_START]);
+	assert(mapping_uses(&m, (1u << 16) | (8 << 8)));
+	assert(!mapping_uses(&m, (1u << 16) | (10 << 8)));
+	assert(mapping_uses(&m, (2u << 16) | (8 << 8) | 9) && mapping_uses(&m, (2u << 16) | (9 << 8) | 8));
+	assert(!mapping_uses(&m, (2u << 16) | (8 << 8) | 10));
+	// eixo com sinal (-127 a 127) e direcional de 1 a 8
+	static const uint8_t signed_desc[] = {
+		0x05, 0x01, 0x09, 0x30, 0x09, 0x33, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02,
+		0x09, 0x39, 0x15, 0x01, 0x25, 0x08, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+	};
+	static HidInfo si;
+	assert(hid_parse(signed_desc, sizeof signed_desc, &si));
+	const HidField *sx = hid_find(&si, 1, 0x30, 0);
+	assert(sx->lmin == -127 && sx->lmax == 127);
+	assert(hid_scale(0x81, sx) == -32768 && hid_scale(0x7F, sx) == 32767 && hid_scale(0, sx) == 0);
+	static Mapping sm;
+	sm.axis_count = 1;
+	sm.axes[0] = (AxisMap){ 0x33, AXIS_RX };
+	uint8_t sp[3] = { 0, 0, 1 };
+	Report sr = { 0 };
+	hid_fill_report(sp, sizeof sp, &si, 0, &sm, &sr);
+	assert(sr.axis[AXIS_RX] == 0 && sr.has_hat && sr.hat == 0);
+	sp[1] = 0x7F;
+	sp[2] = 0;
+	hid_fill_report(sp, sizeof sp, &si, 0, &sm, &sr);
+	assert(sr.axis[AXIS_RX] == 255 && sr.hat == HAT_NEUTRAL);
+	int n2;
+	Mapping am = { 0 };
+	am.axis_count = 2;
+	am.axes[0] = (AxisMap){ 0x33, AXIS_RX };
+	am.axes[1] = (AxisMap){ 0x32, AXIS_Z };
+	mapping_set_axis(&am, 3, AXIS_Z, true, 500); // analogico direito estava em Rx
+	assert(am.axis_count == 1 && am.axes[0].usage == 0x33 && am.axes[0].field == AXIS_Z);
+	assert(am.invert == (1u << 3) && am.center[AXIS_Z] == -500 && am.deadzone[AXIS_Z] == 1600);
+	mapping_set_axis(&am, 2, AXIS_RX, false, -32768);
+	assert(am.axis_count == 2 && !am.deadzone[AXIS_RX]);
+	assert(axis_calibrate(1200, 1000, 500) == 0 && axis_calibrate(32767, 1000, 1600) == 32767);
+	assert(axis_calibrate(-32768, -1000, 1600) == -32768 && axis_calibrate(1234, 0, 0) == 1234);
+	int16_t base[AXIS_COUNT] = { 0 }, cur[AXIS_COUNT] = { 0 };
+	bool inv;
+	cur[AXIS_Y] = -30000;
+	assert(axis_capture_detect(base, cur, 0x3F, 0, &inv) == AXIS_Y && inv);
+	n2 = mapping_write_json(&am, 1, text, sizeof text - 1);
+	assert(n2 > 0);
+	text[n2] = 0;
+	assert(mapping_parse_json(text, back, 4) == 1 && !memcmp(back[0].center, am.center, sizeof am.center) &&
+		!memcmp(back[0].deadzone, am.deadzone, sizeof am.deadzone));
 	puts("OK");
 	return 0;
 }

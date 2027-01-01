@@ -27,6 +27,12 @@ Experimental on-console HID driver focused on providing third-party, non-XInput 
 3. Controllers with a built-in mapping will start working right away. For all other controllers that are USB HID compliant, a mapping assistant will be started that guides you through the process of mapping your controller.
 4. Enjoy :)
 
+## Remapear um controle
+
+Conecte o controle (ou carregue o plugin com ele conectado) já segurando um botão, e mantenha por 6 segundos. O aperto precisa começar nos primeiros 5 segundos. Quando o aviso aparecer, solte tudo e siga o assistente. Se pular todos os passos, o mapeamento anterior é mantido.
+
+Botões e direcional valem em qualquer controle; analógicos e gatilhos, nos controles com suporte embutido. Os analógicos não são remapeados. **Ainda não testado em console.**
+
 ---
 
 ## Mudanças Técnicas no Porte XSDK
